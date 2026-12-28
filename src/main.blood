@@ -1,0 +1,46 @@
+/// The `better-gh` command.
+namespace better_gh
+
+const USAGE: str = """
+usage: better-gh <command> [options]
+
+  pr-snapshot [pr]       the state of a PR: checks, files, reviews, comments, thread counts
+  pr-threads [pr]        what reviewers wrote, with unresolved inline threads
+  ci-failures [run-id]   failing CI jobs, their steps and the log lines that matter
+
+Run better-gh <command> --help for its options. Needs the GitHub CLI (gh), signed in.
+"""
+
+priv fn dispatch(name: str, rest: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Fail } {
+    match name {
+        "pr-snapshot" => pr_snapshot(rest)?,
+        "pr-threads" => pr_threads(rest)?,
+        "ci-failures" => ci_failures(rest)?,
+        "help" | "--help" | "-h" => "${USAGE}\n",
+        "--version" => "better-gh 0.1.0\n",
+        _ => fail failure(USAGE),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let argv = std.os.args()
+    let name = argv.get_cloned(0) ?? ""
+    let rest: Vec<str> = if argv.len() > 1 { argv.slice(1, argv.len()) } else { [] }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            let report = dispatch(name, rest)?
+            // Agents pipe these into head and tail; a closed pipe is not a failure. Set after gh has run,
+            // because child processes inherit it.
+            std.sys.Process.ignore_sigpipe()
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(report)?
+            0
+        } catch {
+            Fail { msg, .. } => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

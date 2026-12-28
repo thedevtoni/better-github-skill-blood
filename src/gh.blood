@@ -1,0 +1,179 @@
+/// Running `gh`: several calls at once, with the errors a reader can act on.
+namespace better_gh
+
+/// What went wrong. `detail` is `gh`'s own words, without the command line in front.
+pub struct Fail {
+    pub msg: str
+    pub detail: str
+}
+
+pub fn failure(msg: str) -> Fail { Fail { msg: msg.clone(), detail: msg.clone() } }
+
+/// One `gh` call. `ok` lists exit codes that still carry a valid answer
+/// (`gh pr checks` exits 1 for failing checks and 8 for pending ones).
+pub struct Call {
+    pub args: Vec<str>
+    pub ok: Vec<u8> = []
+}
+
+pub fn call(args: Vec<str>) -> Call { Call { args: args.clone() } }
+
+/// Appends `-R repo` when the user named one; otherwise `gh` resolves the current directory's repo.
+pub fn in_repo(move args: Vec<str>, repo: Option<str>) -> Vec<str> {
+    if repo is .Some(r) {
+        args.push("-R")
+        args.push(r.clone())
+    }
+    args
+}
+
+/// Runs every call at the same time and answers in the same order.
+pub fn run_all(calls: Vec<Call>) -> Vec<Result<str, Fail>> needs { std.sys.Process } {
+    let answers: Vec<Result<str, Fail>> = []
+    if calls.is_empty() { return answers }
+    let cmds: Vec<std.sys.Command> = []
+    for c in calls {
+        let cmd = std.sys.command("gh")
+        cmd.args = c.args.clone()
+        cmds.push(cmd)
+    }
+    let outs = std.sys.run_capture_batch(cmds, cmds.len()) catch {
+        std.sys.IoError { path, kind } => {
+            let why = failure("could not run gh: ${kind.message()}")
+            for _ in calls { answers.push(.Err(why.clone())) }
+            return answers
+        }
+    }
+    for i in 0..calls.len() { answers.push(try settle(calls[i], outs[i])) }
+    answers
+}
+
+pub fn run_one(c: Call) -> str needs { std.sys.Process } fails { Fail } {
+    let answers = run_all([c.clone()])
+    take(mut answers, 0)?
+}
+
+/// Moves answer `i` out, raising it if the call failed.
+pub fn take(mut answers: Vec<Result<str, Fail>>, i: u64) -> str fails { Fail } {
+    let slot: Result<str, Fail> = .Ok("")
+    std.mem.swap(mut slot, mut answers[i])
+    match move slot {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn parse(text: str, what: str) -> std.json.Value fails { Fail } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail failure("unexpected non-JSON from gh $what: ${head(text, 200)}")
+    }
+}
+
+/// The command as shown in errors: arguments can hold whole GraphQL queries, so each keeps one short line.
+priv fn shown(c: Call) -> str {
+    let out = "gh"
+    for a in c.args {
+        out.push(" ")
+        out.push(truncate(first_line(a), 60))
+    }
+    out
+}
+
+pub fn settle(c: Call, out: std.sys.BytesOutput) -> str fails { Fail } {
+    if out.spawn is .Some(e) {
+        if e.kind is .NotFound { fail failure("gh not found on PATH; install the GitHub CLI") }
+        fail failure("could not run gh: ${e.kind.message()}")
+    }
+    let cmd = shown(c)
+    if out.truncated { fail Fail { msg: "$cmd\noutput exceeded 128MB", detail: "output exceeded 128MB" } }
+    let stdout = std.text.from_utf8_lossy(out.stdout)
+    let code: Option<u8> = if out.status is .Code(n) { .Some(n) } else { .None }
+    if code == .Some(0) { return stdout }
+    let stderr = std.text.from_utf8_lossy(out.stderr)
+    if code is .Some(n) {
+        // An accepted code with nothing on stdout is a real error: `pr checks` also exits 1 for a bad PR number.
+        if c.ok.contains(n) && (!stdout.trim().is_empty() || stderr.trim().is_empty()) { return stdout }
+    }
+    let said = if !stderr.is_empty() { stderr } else if !stdout.is_empty() { stdout } else { "Command failed: $cmd" }
+    let detail = truncate(said.trim(), 2000)
+    fail Fail { msg: "$cmd\n$detail", detail }
+}
+
+/// `owner/name` made of letters, digits, `_`, `.` and `-`.
+pub fn check_repo(flag: Option<str>) fails { Fail } {
+    let .Some(r) = flag else { return }
+    let slashes: u64 = 0
+    let ok = !r.starts_with("/") && !r.ends_with("/")
+    for i in 0..r.len() {
+        let b = r.byte(i)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if b == '/' { slashes += 1 } else if !word && b != '_' && b != '.' && b != '-' { ok = false }
+    }
+    if !ok || slashes != 1 { fail failure("--repo must be owner/repo, got: $r") }
+}
+
+pub fn repo_view_call() -> Call { call(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]) }
+
+priv fn sign_in_problem(msg: str) -> bool {
+    contains_ci(msg, "gh not found") || contains_ci(msg, "auth login") || contains_ci(msg, "authentication")
+}
+
+/// A failed `gh repo view`, in words that say what to do.
+pub fn repo_view_failure(e: Fail) -> Fail {
+    if sign_in_problem(e.msg) { return e.clone() }
+    failure("not inside a repo with a GitHub remote; pass -R owner/repo")
+}
+
+/// Whether `e` says the current directory has no GitHub repo.
+pub fn no_repo_here(e: Fail) -> bool {
+    contains_ci(e.detail, "not a git repository") || contains_ci(e.detail, "git remotes")
+        || contains_ci(e.detail, "failed to run git") || contains_ci(e.detail, "unable to determine base repo")
+}
+
+/// The PR number given on the command line, or `.None` for the current branch's PR.
+pub fn pr_number(arg: Option<str>, repo: Option<str>) -> Option<u64> fails { Fail } {
+    let .Some(raw) = arg else {
+        // The current branch belongs to the current directory's repo, which -R may not name.
+        if repo.is_some() { fail failure("with -R, also pass the PR number") }
+        return .None
+    }
+    let n = std.num.parse_u64(raw.trim()) ?? 0
+    if n == 0 || !all_digits(raw.trim()) { fail failure("PR must be a positive number, got: $raw") }
+    .Some(n)
+}
+
+pub fn branch_pr_call() -> Call { call(["pr", "view", "--json", "number"]) }
+
+/// `gh api graphql` for one PR. Without `-R`, `gh` fills the `{owner}` and `{repo}` placeholders from the
+/// current directory, which saves asking `gh repo view` first and waiting for its answer.
+pub fn graphql_call(query: str, repo: Option<str>, number: u64, extra: Vec<str>) -> Call {
+    let args: Vec<str> = ["api", "graphql", "-f", "query=$query"]
+    if repo is .Some(r) {
+        let slash = r.find("/") ?? r.len()
+        // -f keeps an all-digit name such as "2048" a string; -F would send a number.
+        args.push("-f")
+        args.push("owner=${r[0..slash]}")
+        args.push("-f")
+        args.push("repo=${r[slash + 1..r.len()]}")
+    } else {
+        args.push("-F")
+        args.push("owner={owner}")
+        args.push("-F")
+        args.push("repo={repo}")
+    }
+    args.push("-F")
+    args.push("number=$number")
+    for x in extra { args.push(x.clone()) }
+    Call { args }
+}
+
+/// `data.repository` of a GraphQL answer.
+pub fn repository_of(text: str) -> std.json.Value fails { Fail } {
+    let v = parse(text, "api graphql")?
+    if v.get_view("data") is .Some(d) {
+        if d.get_view("repository") is .Some(r) {
+            if r.get_view("pullRequest") is .Some(p) { if p.is_object() { return r.to_owned() } }
+        }
+    }
+    fail failure("GitHub returned no such pull request")
+}

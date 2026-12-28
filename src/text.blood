@@ -1,0 +1,101 @@
+/// String helpers that count the way JavaScript does (UTF-16 units), so limits and markers match the original.
+namespace better_gh
+
+/// UTF-16 units in `s`.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 240 { n += 2 } else if b < 128 || b >= 192 { n += 1 }
+    }
+    n
+}
+
+/// The first `max` UTF-16 units of `s`. A cut through a surrogate pair prints U+FFFD, as Node does.
+pub fn head(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128 && b < 192 { continue }
+        if n == max { return s[0..i].clone() }
+        if b >= 240 {
+            if n + 1 == max {
+                let cut = s[0..i].clone()
+                cut.push("\u{fffd}")
+                return cut
+            }
+            n += 2
+        } else {
+            n += 1
+        }
+    }
+    s.clone()
+}
+
+/// `s`, or its first `max` units and a marker saying how many are missing.
+pub fn truncate(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let n = utf16_len(s)
+    if n <= max { return s.clone() }
+    let cut = head(s, max)
+    "$cut […+${n - max} chars]"
+}
+
+pub fn pad_end(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = utf16_len(s)
+    for _ in n..std.num.max(n, width) { out.push(" ") }
+    out
+}
+
+pub fn first_line(s: str) -> str {
+    let end = s.find("\n") ?? s.len()
+    s[0..end].clone()
+}
+
+pub fn last_line(s: str) -> str {
+    let nl = s.rfind("\n") catch { NotFound { .. } => return s.clone() }
+    s[nl + 1..s.len()].clone()
+}
+
+pub fn contains_ci(s: str, lower: str) -> bool {
+    std.text.ascii_lower_str(s).contains(lower)
+}
+
+pub fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    !s.is_empty()
+}
+
+pub fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { one.clone() } else { many.clone() }
+}
+
+/// Milliseconds are enough for GitHub, but nanoseconds are what `std.time` gives. `.None` is JavaScript's `NaN`.
+pub fn instant(s: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => return .None }
+    .Some(t.ns)
+}
+
+/// `--since`: ISO 8601, where a bare date is UTC and a date and time without an offset is local, as in JavaScript.
+pub fn since_instant(raw: str) -> Option<i64> needs { std.sys.Clock } {
+    let s = raw.trim()
+    if s.len() == 4 { return instant("$s-01-01T00:00:00Z") }
+    if s.len() == 7 { return instant("$s-01T00:00:00Z") }
+    if s.len() == 10 { return instant("${s}T00:00:00Z") }
+    if s.len() < 16 || !s.is_char_boundary(10) || !s.is_char_boundary(11) || !s.is_char_boundary(16) { return .None }
+    let date = s[0..10]
+    let clock = s[11..16]
+    let rest = s[16..s.len()]
+    if !rest.starts_with(":") { rest = ":00$rest" }
+    let full = "${date}T$clock$rest"
+    if instant(full) is .Some(t) { return .Some(t) }
+    let .Some(as_utc) = instant("${full}Z") else { return .None }
+    let near = std.sys.Clock.zone_offset(std.time.Timestamp { ns: as_utc }) ?? 0
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: as_utc - near * 1_000_000_000 }) ?? 0
+    .Some(as_utc - offset * 1_000_000_000)
+}

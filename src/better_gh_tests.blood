@@ -1,0 +1,65 @@
+namespace better_gh
+
+test "truncate counts UTF-16 units and says what is missing" {
+    assert truncate("hello", 5) == "hello"
+    assert truncate("hello!", 5) == "hello […+1 chars]"
+    assert truncate("ééé", 3) == "ééé"
+    assert truncate("a👩b", 2) == "a\u{fffd} […+2 chars]"
+}
+
+test "options follow Node's parseArgs" {
+    let opts: Vec<Opt> = [Opt { long: "repo", short: "R", takes: true }, Opt { long: "json", short: "", takes: false }]
+    let a = parse_args(["5", "-Ra/b", "--json", "--", "-x"], opts)?
+    assert a.value("repo") == .Some("a/b")
+    assert a.has("json")
+    assert a.positionals.len() == 2 && a.positionals[1] == "-x"
+    assert (try parse_args(["--nope"], opts)).is_err()
+    assert (try parse_args(["-R"], opts)).is_err()
+    assert (try parse_args(["-R", "-x"], opts)).is_err()
+}
+
+test "repo names" {
+    assert (try check_repo(.Some("a.b/c_d-1"))).is_ok()
+    for bad in ["a", "a/b/c", "/b", "a/", "a b/c"] { assert (try check_repo(.Some(bad.clone()))).is_err() }
+}
+
+test "error words match whole words only" {
+    assert looks_bad("Error: boom") && looks_bad("2 tests FAILED") && looks_bad("a panic here")
+    assert !looks_bad("terror") && !looks_bad("errors") && !looks_bad("unfailing")
+}
+
+test "the snippet keeps 40 lines before the last error and 5 after" {
+    let lines: Vec<str> = []
+    for i in 0..200u64 { lines.push(if i == 100 { "##[error]x" } else { "l$i" }) }
+    let s = snippet(std.text.join(lines, "\n"))
+    assert s.starts_with("l60\n") && s.ends_with("\nl105")
+}
+
+test "escape sequences are removed, broken ones kept" {
+    assert strip_ansi("\u{1b}[31mred\u{1b}[0m") == "red"
+    assert strip_ansi("\u{1b}]0;t\u{7}x") == "x"
+    assert strip_ansi("a\u{1b}[1;3") == "a\u{1b}[1;3"
+}
+
+test "names and links" {
+    assert slug("Build (é, 20.x)") == "build-20-x"
+    assert slug("--") == "job"
+    assert run_id_in("https://github.com/o/r/actions/runs/42/job/7") == .Some("42")
+    assert run_id_in("https://ci.example/x").is_none()
+}
+
+test "since accepts ISO 8601" {
+    provide { std.sys.Clock.Fixed } {
+        assert since_instant("2026-06") == instant("2026-06-01T00:00:00Z")
+        assert since_instant("2026-06-01T10:00+02:00") == instant("2026-06-01T08:00:00Z")
+        assert since_instant("junk").is_none() && since_instant("2026-13-40").is_none()
+    }
+}
+
+test "a missing gh and an accepted exit code" {
+    let c = Call { args: ["pr", "checks"], ok: [1] }
+    let red = std.sys.BytesOutput { status: .Code(1), stdout: std.bytes.of_str("[]") }
+    assert settle(c, red)? == "[]"
+    let broken = std.sys.BytesOutput { status: .Code(1), stdout: [], stderr: std.bytes.of_str("HTTP 502\n") }
+    assert (try settle(c, broken)).is_err()
+}

@@ -1,0 +1,523 @@
+/// `ci-failures`: from red checks to the failing jobs, their steps and the lines around the error.
+namespace better_gh
+
+const CI_USAGE: str = """
+usage: better-gh ci-failures [run-id] [--pr N] [-R owner/repo] [--json]
+       better-gh ci-failures --list [--workflow W] [-L n] [-R owner/repo] [--json]
+
+Failing GitHub Actions jobs with log snippets, for a run id, a PR, or the
+current branch's PR. Exits 0 when the report succeeds, even if CI is red.
+  --list      recent runs with conclusions, to find the failing run id;
+              -L n runs (default 10), --workflow W filters by name or file
+  --json      structured output, shape:
+              { repo, pr?, runs: [{runId, workflow, conclusion, url, checks[],
+                jobs: [{name, conclusion, url, failedSteps[],
+                        log: {file, lines, snippet} | {error}}]}],
+                external: [{name, state, bucket, link}] }
+"""
+
+const LOG_TTL_NS: i64 = 7_200_000_000_000
+
+pub fn is_failing(conclusion: str) -> bool {
+    conclusion == "failure" || conclusion == "cancelled" || conclusion == "timed_out" || conclusion == "action_required"
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Whether `word` stands on its own in the lower-cased `line`.
+priv fn has_word(line: str, word: str) -> bool {
+    let from: u64 = 0
+    while from < line.len() {
+        let at = line.find_from(word, from) catch { NotFound { .. } => return false }
+        let end = at + word.len()
+        if (at == 0 || !is_word(line.byte(at - 1))) && (end == line.len() || !is_word(line.byte(end))) { return true }
+        from = at + 1
+    }
+    false
+}
+
+/// Whether a log line reads like an error.
+pub fn looks_bad(line: str) -> bool {
+    let l = std.text.ascii_lower_str(line)
+    for s in ["##[error]", "exception", "traceback", "panic", "fatal"] { if l.contains(s) { return true } }
+    for w in ["error", "fail", "failed", "failure"] { if has_word(l, w) { return true } }
+    false
+}
+
+/// The lines around the last error. The end of a failed log is cleanup noise and the cause sits just
+/// above the last error marker, so the window holds 40 lines before it and 5 after.
+pub fn snippet(log: str) -> str {
+    let lines = log.split("\n")
+    let n = lines.len()
+    let hit: Option<u64> = .None
+    let i = n
+    while i > 0 && hit.is_none() {
+        i -= 1
+        if lines[i].contains("##[error]") { hit = .Some(i) }
+    }
+    i = n
+    while i > 0 && hit.is_none() {
+        i -= 1
+        if looks_bad(lines[i]) { hit = .Some(i) }
+    }
+    let from = std.num.max(n, 100) - 100
+    let to = n
+    if hit is .Some(at) {
+        from = std.num.max(at, 40) - 40
+        to = std.num.min(n, at + 6)
+    }
+    std.text.join(lines.slice(from, to), "\n")
+}
+
+/// `log` without terminal escape sequences (colours, cursor moves, titles).
+pub fn strip_ansi(log: str) -> str {
+    if !log.contains("\u{1b}") { return log.clone() }
+    let out = std.bytes.Bytes.with_capacity(log.len())
+    let b: [u8] = log
+    let i: u64 = 0
+    let kept: u64 = 0
+    while i < b.len() {
+        if b[i] != 27 {
+            i += 1
+            continue
+        }
+        let end = escape_end(b, i)
+        if end == i {
+            i += 1
+            continue
+        }
+        out.push_bytes(b[kept..i])
+        i = end
+        kept = end
+    }
+    out.push_bytes(b[kept..b.len()])
+    out.into_str_lossy()
+}
+
+/// Where the escape sequence at `i` ends, or `i` when it isn't a whole one.
+priv fn escape_end(b: [u8], i: u64) -> u64 {
+    let j = i + 1
+    if j >= b.len() { return i }
+    if b[j] == '[' {
+        j += 1
+        while j < b.len() && ((b[j] >= '0' && b[j] <= '9') || b[j] == ';' || b[j] == '?') { j += 1 }
+        while j < b.len() && b[j] >= ' ' && b[j] <= '/' { j += 1 }
+        if j < b.len() && b[j] >= '@' && b[j] <= '~' { return j + 1 }
+        return i
+    }
+    if b[j] == ']' {
+        j += 1
+        while j < b.len() && b[j] != 7 && b[j] != 27 { j += 1 }
+        if j < b.len() && b[j] == 7 { return j + 1 }
+        if j + 1 < b.len() && b[j] == 27 && b[j + 1] == '\\' { return j + 2 }
+    }
+    i
+}
+
+/// A job name as part of a file name.
+pub fn slug(name: str) -> str {
+    let out = ""
+    let l = std.text.ascii_lower_str(name)
+    let gap = false
+    for i in 0..l.len() {
+        let b = l.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            out.push_byte(b)
+        } else {
+            gap = true
+        }
+    }
+    if out.is_empty() { "job" } else { head(out, 60) }
+}
+
+/// The run id in a link to GitHub Actions.
+pub fn run_id_in(link: str) -> Option<str> {
+    let mark = "/actions/runs/"
+    let from: u64 = 0
+    while from < link.len() {
+        let at = link.find_from(mark, from) catch { NotFound { .. } => return .None }
+        let start = at + mark.len()
+        let end = start
+        while end < link.len() && link.byte(end) >= '0' && link.byte(end) <= '9' { end += 1 }
+        if end > start { return .Some(link[start..end].clone()) }
+        from = start
+    }
+    .None
+}
+
+/// Indents every line, counting a carriage return as a line end like JavaScript's `/^/gm`.
+pub fn indent(s: str, by: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 256)
+    out.push_str(by)
+    let b: [u8] = s
+    for i in 0..b.len() {
+        out.push_byte(b[i])
+        if b[i] == '\n' || b[i] == '\r' { out.push_str(by) }
+    }
+    out.into_str_lossy()
+}
+
+pub enum Log {
+    Saved { file: str, lines: u64, snippet: str }
+    Missing(str)
+}
+
+pub struct Job {
+    pub id: u64
+    pub name: str
+    pub conclusion: str
+    pub url: str
+    pub failed_steps: Vec<str>
+    pub log: Log
+}
+
+pub struct Run {
+    pub id: str
+    pub checks: Vec<str>
+    pub workflow: str = ""
+    pub conclusion: str = ""
+    pub url: str = ""
+    pub jobs: Vec<Job> = []
+    /// Set when the run couldn't be read, for example because it was deleted.
+    pub error: Option<str> = .None
+}
+
+priv fn read_run(mut r: Run, text: str) fails { Fail } {
+    let v = parse(text, "run view ${r.id}")?
+    r.workflow = text_at(v, "workflowName")
+    r.conclusion = text_at(v, "conclusion")
+    r.url = text_at(v, "url")
+    if v.get_view("jobs") is .Some(jobs) {
+        for i in 0..jobs.len() {
+            if jobs.at_view(i) is .Some(j) {
+                if !is_failing(text_at(j, "conclusion")) { continue }
+                let steps: Vec<str> = []
+                if j.get_view("steps") is .Some(list) {
+                    if list.is_array() {
+                        for k in 0..list.len() {
+                            if list.at_view(k) is .Some(s) { if is_failing(text_at(s, "conclusion")) { steps.push(text_at(s, "name")) } }
+                        }
+                    }
+                }
+                r.jobs.push(Job {
+                    id: u64_at(j, "databaseId"),
+                    name: text_at(j, "name"),
+                    conclusion: text_at(j, "conclusion"),
+                    url: text_at(j, "url"),
+                    failed_steps: steps,
+                    log: .Missing(""),
+                })
+            }
+        }
+    }
+}
+
+/// A new private directory for this report's logs. Logs must outlive the process, because their paths are
+/// printed for later searches, but not the session: directories older than two hours are removed.
+priv fn make_log_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
+    let base = std.sys.temp_dir()
+    let now = std.sys.Clock.wall().ns
+    let entries = std.sys.Fs.list(base) ?? []
+    for e in entries {
+        if !e.name.starts_with("gh-ci") || !(e.kind is .Dir) { continue }
+        let old = std.path.join(base, e.name)
+        if (try std.sys.Fs.stat(old)) is .Ok(st) {
+            // A directory that another run removed first, or that someone else owns, is not a problem.
+            if now - st.modified.ns > LOG_TTL_NS { let _ = try std.sys.Fs.remove_tree(old) }
+        }
+    }
+    let seed = now.to_u64()
+    for i in 0..64u64 {
+        let dir = std.path.join(base, "gh-ci-${seed + i}")
+        try {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            return dir
+        } catch {
+            std.sys.IoError { kind, .. } => if !(kind is .Exists) { fail failure("could not create $dir: ${kind.message()}") }
+        }
+    }
+    fail failure("could not create a log directory in $base")
+}
+
+priv fn log_calls(repo: str, jobs: Vec<u64>, escapes: bool) -> Vec<Call> {
+    let calls: Vec<Call> = []
+    for id in jobs {
+        let args: Vec<str> = ["api", "repos/$repo/actions/jobs/$id/logs"]
+        // gh 2.100 and later refuses to print colour codes without this flag, and older versions don't know it.
+        if escapes { args.push("--allow-escape-sequences") }
+        calls.push(Call { args })
+    }
+    calls
+}
+
+priv fn save_log(dir: str, id: u64, name: str, raw: str) -> Log needs { std.sys.Fs } {
+    if raw.starts_with("PK") { return .Missing("log came back as a zip archive; open the job URL instead") }
+    let log = strip_ansi(raw)
+    let file = std.path.join(dir, "$id-${slug(name)}.log")
+    try {
+        std.sys.Fs.write_atomic(file, log)?
+        .Saved { file, lines: std.text.count(log, "\n") + 1, snippet: snippet(log) }
+    } catch {
+        std.sys.IoError { kind, .. } => .Missing("could not write $file: ${kind.message()}")
+    }
+}
+
+priv fn log_problem(move e: Fail) -> Log {
+    if e.detail.contains("404") { .Missing("log not available yet (job still running?)") } else { .Missing(last_line(e.msg)) }
+}
+
+/// Reads all runs at once, then all of their failing jobs' logs at once.
+priv fn analyze(repo: str, mut runs: Vec<Run>, dir: str) needs { std.sys.Process, std.sys.Fs } {
+    let views: Vec<Call> = []
+    for r in runs { views.push(call(["run", "view", r.id.clone(), "-R", repo.clone(), "--json", "jobs,workflowName,conclusion,url"])) }
+    let texts = run_all(views)
+    let ids: Vec<u64> = []
+    for i in 0..runs.len() {
+        // One dead run (deleted, or past its retention) becomes an error entry, not a dead report.
+        try { read_run(mut runs[i], take(mut texts, i)?)? } catch { Fail { msg, .. } => runs[i].error = .Some(msg.clone()) }
+        for j in runs[i].jobs { ids.push(j.id) }
+    }
+    let logs = run_all(log_calls(repo, ids, true))
+    let again: Vec<u64> = []
+    let slots: Vec<u64> = []
+    for i in 0..logs.len() {
+        if logs[i] is .Err(e) {
+            if contains_ci(e.detail, "unknown flag") {
+                again.push(ids[i])
+                slots.push(i)
+            }
+        }
+    }
+    let retried = run_all(log_calls(repo, again, false))
+    for k in 0..slots.len() { std.mem.swap(mut logs[slots[k]], mut retried[k]) }
+    let at: u64 = 0
+    for i in 0..runs.len() {
+        for k in 0..runs[i].jobs.len() {
+            let log: Log = try { save_log(dir, ids[at], runs[i].jobs[k].name, take(mut logs, at)?) } catch { Fail { msg, detail } => log_problem(Fail { msg: msg.clone(), detail: detail.clone() }) }
+            runs[i].jobs[k].log = log
+            at += 1
+        }
+    }
+}
+
+priv fn list_runs(a: Args, flag: Option<str>) -> str needs { std.sys.Process } fails { Fail } {
+    let limit: u64 = 10
+    if a.value("limit") is .Some(raw) {
+        limit = std.num.parse_u64(raw.trim()) ?? 0
+        if limit == 0 { fail failure("-L must be a positive number, got: $raw") }
+    }
+    let args = in_repo(["run", "list"], flag)
+    for x in ["--limit", "$limit", "--json", "databaseId,workflowName,displayTitle,event,status,conclusion,createdAt"] { args.push(x.clone()) }
+    let workflow = a.value("workflow")
+    if workflow is .Some(name) {
+        args.push("--workflow")
+        args.push(name.clone())
+    }
+    let calls: Vec<Call> = [Call { args }]
+    if flag.is_none() { calls.push(repo_view_call()) }
+    let got = run_all(calls)
+    let repo = repo_from(mut got, 1, flag)?
+    let rows = parse(take(mut got, 0)?, "run list -R")?
+
+    if a.has("json") {
+        let w = Writer.new()
+        w.open("{")
+        w.text_field("repo", repo)
+        w.key("runs")
+        w.value(rows)
+        w.close("}")
+        w.out.push_byte('\n')
+        return w.out.into_str_lossy()
+    }
+    let filter = if workflow is .Some(name) { " · workflow $name" } else { "" }
+    let out = "$repo: last ${rows.len()} runs$filter\n"
+    for i in 0..rows.len() {
+        if rows.at_view(i) is .Some(r) {
+            let conclusion = text_at(r, "conclusion")
+            let mark = if conclusion == "success" { "✓" } else if is_failing(conclusion) { "✗" } else { "○" }
+            let shown = if conclusion.is_empty() { text_at(r, "status") } else { conclusion }
+            let workflow_name = text_at(r, "workflowName")
+            let title = text_at(r, "displayTitle")
+            let tail = if !title.is_empty() && title != workflow_name { " · ${truncate(title, 48)}" } else { "" }
+            let when = head(text_at(r, "createdAt"), 16).replace("T", " ")
+            out.push("$mark ${u64_at(r, "databaseId")}  $when  ${pad_end(shown, 11)} ${pad_end(text_at(r, "event"), 17)} $workflow_name$tail\n")
+        }
+    }
+    if rows.len() > 0 {
+        let where_ = if flag.is_some() { " -R $repo" } else { "" }
+        out.push("\ndrill into a failure: better-gh ci-failures <run-id>$where_\n")
+    }
+    out
+}
+
+/// The repo the user named, or answer `i`, which is `gh repo view`'s.
+priv fn repo_from(mut got: Vec<Result<str, Fail>>, i: u64, flag: Option<str>) -> str fails { Fail } {
+    if flag is .Some(r) { return r.clone() }
+    let text = take(mut got, i) catch { Fail { msg, detail } => fail repo_view_failure(Fail { msg: msg.clone(), detail: detail.clone() }) }
+    text.trim()
+}
+
+priv fn write_report(repo: str, pr: Option<u64>, runs: Vec<Run>, external: Vec<std.json.Value>) -> str {
+    let w = Writer.new()
+    w.open("{")
+    w.text_field("repo", repo)
+    if pr is .Some(n) { w.num_field("pr", n) }
+    w.key("runs")
+    w.open("[")
+    for r in runs {
+        w.item()
+        w.open("{")
+        w.text_field("runId", r.id)
+        if r.error is .Some(e) {
+            w.texts_field("checks", r.checks)
+            w.text_field("error", e)
+            w.close("}")
+            continue
+        }
+        w.text_field("workflow", r.workflow)
+        w.text_field("conclusion", r.conclusion)
+        w.text_field("url", r.url)
+        w.texts_field("checks", r.checks)
+        w.key("jobs")
+        w.open("[")
+        for j in r.jobs {
+            w.item()
+            w.open("{")
+            w.text_field("name", j.name)
+            w.text_field("conclusion", j.conclusion)
+            w.text_field("url", j.url)
+            w.texts_field("failedSteps", j.failed_steps)
+            w.key("log")
+            w.open("{")
+            match j.log {
+                .Saved { file, lines, snippet } => {
+                    w.text_field("file", file)
+                    w.num_field("lines", lines)
+                    w.text_field("snippet", snippet)
+                }
+                .Missing(why) => w.text_field("error", why),
+            }
+            w.close("}")
+            w.close("}")
+        }
+        w.close("]")
+        w.close("}")
+    }
+    w.close("]")
+    w.key("external")
+    w.open("[")
+    for c in external {
+        w.item()
+        w.value(c)
+    }
+    w.close("]")
+    w.close("}")
+    w.out.push_byte('\n')
+    w.out.into_str_lossy()
+}
+
+pub fn ci_failures(argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fail } {
+    let a = parse_args(argv, [
+        Opt { long: "pr", short: "", takes: true },
+        Opt { long: "repo", short: "R", takes: true },
+        Opt { long: "list", short: "", takes: false },
+        Opt { long: "workflow", short: "", takes: true },
+        Opt { long: "limit", short: "L", takes: true },
+        Opt { long: "json", short: "", takes: false },
+        // Does nothing: the other two commands have --full, so agents pass it here too.
+        Opt { long: "full", short: "", takes: false },
+        Opt { long: "help", short: "h", takes: false },
+    ])?
+    if a.has("help") { return "${CI_USAGE}\n" }
+    let flag = a.value("repo")
+    check_repo(flag)?
+    if a.has("list") { return list_runs(a, flag)? }
+
+    let repo = ""
+    let number: Option<u64> = .None
+    let runs: Vec<Run> = []
+    let external: Vec<std.json.Value> = []
+    if a.first() is .Some(id) && !id.is_empty() {
+        if !all_digits(id) { fail failure(CI_USAGE) }
+        repo = if flag is .Some(r) { r.clone() } else {
+            run_one(repo_view_call()) catch { Fail { msg, detail } => fail repo_view_failure(Fail { msg: msg.clone(), detail: detail.clone() }) }
+        }
+        repo = repo.trim()
+        runs.push(Run { id: id.clone(), checks: [] })
+    } else {
+        let given = a.value("pr")
+        if given is .Some(raw) {
+            if !all_digits(raw) { fail failure("--pr must be a number, got: $raw") }
+            number = .Some(std.num.parse_u64(raw) ?? 0)
+        } else if flag.is_some() {
+            // The current branch belongs to the current directory's repo, which -R may not name.
+            fail failure("with -R, also pass --pr N or a run id")
+        }
+        let calls: Vec<Call> = [checks_call(number, flag, "name,state,bucket,link")]
+        if flag.is_none() { calls.push(repo_view_call()) }
+        if number.is_none() { calls.push(branch_pr_call()) }
+        let got = run_all(calls)
+        repo = repo_from(mut got, 1, flag)?
+        if number.is_none() { number = .Some(u64_at(parse(take(mut got, 2)?, "pr view --json")?, "number")) }
+        let answer: Result<str, Fail> = try take(mut got, 0)
+        let checks = checks_or_none(move answer)?
+        for i in 0..checks.len() {
+            if checks.at_view(i) is .Some(c) {
+                if text_at(c, "bucket") != "fail" { continue }
+                let .Some(id) = run_id_in(text_at(c, "link")) else {
+                    external.push(c.to_owned())
+                    continue
+                }
+                let name = text_at(c, "name")
+                let known: Option<u64> = .None
+                for k in 0..runs.len() { if runs[k].id == id { known = .Some(k) } }
+                if known is .Some(k) { runs[k].checks.push(name) } else { runs.push(Run { id, checks: [name] }) }
+            }
+        }
+        if runs.is_empty() && external.is_empty() {
+            if a.has("json") { return write_report(repo, number, runs, external) }
+            let why = if checks.len() == 0 { "no checks reported" } else { "no failing checks" }
+            return "$repo PR #${number ?? 0}: $why\n"
+        }
+    }
+
+    let dir = make_log_dir()?
+    analyze(repo, mut runs, dir)
+    if a.has("json") { return write_report(repo, number, runs, external) }
+
+    let label = if number is .Some(n) { " PR #$n" } else { "" }
+    let out = "$repo$label: ${runs.len()} ${plural(runs.len(), "run", "runs")} analyzed\n\n"
+    for r in runs {
+        if r.error is .Some(e) {
+            out.push("✗ could not analyze run ${r.id}: $e\n\n")
+            continue
+        }
+        if r.jobs.is_empty() && !is_failing(r.conclusion) {
+            let state = if r.conclusion.is_empty() { "in progress" } else { r.conclusion.clone() }
+            out.push("○ ${r.workflow} · run ${r.id} concluded $state, nothing to report\n\n")
+            continue
+        }
+        let via = if r.checks.is_empty() { "" } else { " (checks: ${std.text.join(r.checks, ", ")})" }
+        out.push("✗ ${r.workflow} · run ${r.id} · ${r.conclusion}$via\n  ${r.url}\n")
+        if r.jobs.is_empty() { out.push("  no failing jobs; failure is at the workflow level (startup/config?)\n") }
+        for j in r.jobs {
+            let steps = if j.failed_steps.is_empty() { "" } else { ", failed step: ${std.text.join(j.failed_steps, ", ")}" }
+            out.push("  job: ${j.name} (${j.conclusion})$steps\n")
+            match j.log {
+                .Saved { file, lines, snippet } => out.push("    log: $file ($lines lines)\n    ┄ snippet ┄\n${indent(snippet, "    ")}\n"),
+                .Missing(why) => out.push("    log: $why\n"),
+            }
+        }
+        out.push("\n")
+    }
+    for c in external {
+        let link = text_at(c, "link")
+        if link.is_empty() { link = "(no link)" }
+        out.push("✗ ${text_at(c, "name")} is an external check (not GitHub Actions): $link\n")
+    }
+    out
+}

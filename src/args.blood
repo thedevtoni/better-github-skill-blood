@@ -1,0 +1,106 @@
+/// Command-line options, with the rules and messages of Node's `parseArgs`.
+namespace better_gh
+
+
+pub struct Opt {
+    pub long: str
+    pub short: str
+    pub takes: bool
+}
+
+pub struct Args {
+    pub values: Vec<(str, str)>
+    pub flags: Vec<str>
+    pub positionals: Vec<str>
+}
+
+pub fn Args.has(a: Args, name: str) -> bool { a.flags.contains(name) }
+
+/// The last value given for `name`.
+pub fn Args.value(a: Args, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in a.values { if p.0 == name { found = .Some(p.1.clone()) } }
+    found
+}
+
+pub fn Args.first(a: Args) -> Option<str> { a.positionals.get_cloned(0) }
+
+priv fn shown_opt(o: Opt) -> str {
+    if o.short.is_empty() { "--${o.long}" } else { "-${o.short}, --${o.long}" }
+}
+
+priv fn unknown(name: str) -> Fail {
+    failure("Unknown option '$name'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"$name\"")
+}
+
+pub fn parse_args(argv: Vec<str>, opts: Vec<Opt>) -> Args fails { Fail } {
+    let out = Args { values: [], flags: [], positionals: [] }
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i].clone()
+        i += 1
+        if a == "--" {
+            while i < argv.len() {
+                out.positionals.push(argv[i].clone())
+                i += 1
+            }
+            break
+        }
+        if a.starts_with("--") {
+            let eq = a.find("=") ?? a.len()
+            let name = a[2..std.num.max(2, eq)].clone()
+            let hit: Option<u64> = .None
+            for k in 0..opts.len() { if opts[k].long == name { hit = .Some(k) } }
+            let .Some(k) = hit else { fail unknown("--$name") }
+            let inline: Option<str> = if eq < a.len() { .Some(a[eq + 1..a.len()].clone()) } else { .None }
+            i = store(mut out, opts[k], move inline, argv, i)?
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            let at: u64 = 1
+            while at < a.len() {
+                let hit: Option<u64> = .None
+                for k in 0..opts.len() {
+                    if !opts[k].short.is_empty() && a.byte(at) == opts[k].short.byte(0) { hit = .Some(k) }
+                }
+                let .Some(k) = hit else {
+                    let end = at + 1
+                    while end < a.len() && !a.is_char_boundary(end) { end += 1 }
+                    fail unknown("-${a[at..end].clone()}")
+                }
+                at += 1
+                if opts[k].takes && at < a.len() {
+                    out.values.push((opts[k].long.clone(), a[at..a.len()].clone()))
+                    break
+                }
+                i = store(mut out, opts[k], .None, argv, i)?
+            }
+            continue
+        }
+        out.positionals.push(a)
+    }
+    out
+}
+
+/// Records one option, reading its value from `argv[i]` when it wasn't written inline. Answers the next index.
+priv fn store(mut out: Args, o: Opt, move inline: Option<str>, argv: Vec<str>, i: u64) -> u64 fails { Fail } {
+    let name = shown_opt(o)
+    if !o.takes {
+        if inline.is_some() { fail failure("Option '$name' does not take an argument") }
+        out.flags.push(o.long.clone())
+        return i
+    }
+    if inline is .Some(v) {
+        out.values.push((o.long.clone(), v.clone()))
+        return i
+    }
+    if i >= argv.len() { fail failure("Option '$name <value>' argument missing") }
+    let v = argv[i].clone()
+    if v.starts_with("-") && v.len() > 1 {
+        let typed = argv[i - 1].clone()
+        let example = if typed.starts_with("--") { "$typed=-XYZ" } else { "--${o.long}=-XYZ' or '$typed-XYZ" }
+        fail failure("Option '$typed' argument is ambiguous.\nDid you forget to specify the option argument for '$typed'?\nTo specify an option argument starting with a dash use '$example'.")
+    }
+    out.values.push((o.long.clone(), v))
+    i + 1
+}

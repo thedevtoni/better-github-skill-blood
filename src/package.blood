@@ -1,0 +1,6 @@
+/// `better-gh`: PR state, review conversations and CI failures in one call each, over the `gh` CLI.
+Package {
+    name: "better_gh"
+    version: "0.1.0"
+    entry: "better_gh.main"
+}

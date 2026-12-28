@@ -1,0 +1,327 @@
+/// `pr-threads`: everything reviewers wrote on a PR, with the resolution state `gh` can't show.
+namespace better_gh
+
+const THREADS_USAGE: str = """
+usage: better-gh pr-threads [pr] [-R owner/repo] [--all] [--author login] [--since ISO] [--full] [--json]
+
+Review conversation for a PR: review bodies, issue comments, and unresolved
+inline threads. Resolved/outdated threads are hidden by default (the header
+counts them); --all includes them. Omit [pr] to use the current branch's PR.
+  --all          include resolved and outdated threads
+  --author X     only items by X (threads: any comment by X)
+  --since TS     only items with activity at/after TS (ISO 8601)
+  --full         don't truncate bodies
+  --json         structured output, shape:
+                 { conversation: [{kind: "review"|"comment", state?, author,
+                                   createdAt, body}],
+                   threads: [{isResolved, isOutdated, path, line, originalLine,
+                              moreComments,
+                              comments: [{author, createdAt, body}]}] }
+"""
+
+const THREADS_QUERY: str = r"
+query($owner: String!, $repo: String!, $number: Int!, $cursor: String, $withConvo: Boolean!) {
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    pullRequest(number: $number) {
+      reviews(last: 50) @include(if: $withConvo) {
+        pageInfo { hasPreviousPage }
+        nodes { author { login } state submittedAt body }
+      }
+      comments(last: 50) @include(if: $withConvo) {
+        pageInfo { hasPreviousPage }
+        nodes { author { login } createdAt body }
+      }
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved isOutdated path line originalLine
+          comments(first: 50) {
+            pageInfo { hasNextPage }
+            nodes { author { login } createdAt body }
+          }
+        }
+      }
+    }
+  }
+}"
+
+pub struct Said {
+    pub author: str
+    pub at: str
+    pub body: str
+}
+
+pub struct ConvoItem {
+    /// `.None` for an issue comment.
+    pub state: Option<str>
+    pub said: Said
+}
+
+pub struct Thread {
+    pub resolved: bool
+    pub outdated: bool
+    pub path: str
+    pub line: Option<u64>
+    pub original: Option<u64>
+    pub more: bool
+    pub comments: Vec<Said>
+}
+
+priv struct Conversation {
+    repo: str
+    convo: Vec<ConvoItem>
+    /// Reviews or comments exist beyond the last 50.
+    older: bool
+    threads: Vec<Thread>
+}
+
+priv fn said(v: std.json.Value, at: str) -> Said {
+    Said { author: login_of(v), at: text_at(v, at), body: text_at(v, "body") }
+}
+
+priv fn line_at(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+/// `v[outer].pageInfo[flag]`
+priv fn page_flag(v: std.json.Value, flag: str) -> bool {
+    if v.get_view("pageInfo") is .Some(p) { bool_at(p, flag) } else { false }
+}
+
+pub fn read_thread(n: std.json.Value) -> Thread {
+    let comments: Vec<Said> = []
+    let more = false
+    if n.get_view("comments") is .Some(cs) {
+        more = page_flag(cs, "hasNextPage")
+        if cs.get_view("nodes") is .Some(list) {
+            for i in 0..list.len() { if list.at_view(i) is .Some(c) { comments.push(said(c, "createdAt")) } }
+        }
+    }
+    Thread {
+        resolved: bool_at(n, "isResolved"),
+        outdated: bool_at(n, "isOutdated"),
+        path: text_at(n, "path"),
+        line: line_at(n, "line"),
+        original: line_at(n, "originalLine"),
+        more,
+        comments,
+    }
+}
+
+/// Reviews with words in them, then comments, oldest first.
+pub fn read_convo(pr: std.json.Value) -> Vec<ConvoItem> {
+    let convo: Vec<ConvoItem> = []
+    if pr.get_view("reviews") is .Some(rs) {
+        if rs.get_view("nodes") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(r) {
+                    let state = text_at(r, "state")
+                    // PENDING is the viewer's own draft; an empty body carries no words.
+                    if state == "PENDING" || text_at(r, "body").trim().is_empty() { continue }
+                    convo.push(ConvoItem { state: .Some(state), said: said(r, "submittedAt") })
+                }
+            }
+        }
+    }
+    if pr.get_view("comments") is .Some(cs) {
+        if cs.get_view("nodes") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(c) { convo.push(ConvoItem { state: .None, said: said(c, "createdAt") }) }
+            }
+        }
+    }
+    std.sort.sort_by_key(mut convo) { c => instant(c.said.at) ?? 0 }
+    convo
+}
+
+priv fn read_conversation(repo: Option<str>, number: u64) -> Conversation needs { std.sys.Process } fails { Fail } {
+    let out = Conversation { repo: "", convo: [], older: false, threads: [] }
+    let cursor = ""
+    let first = true
+    while first || !cursor.is_empty() {
+        // Reviews and comments don't follow the thread cursor, so only the first page asks for them.
+        let extra: Vec<str> = ["-F", "withConvo=$first"]
+        if !cursor.is_empty() {
+            extra.push("-f")
+            extra.push("cursor=$cursor")
+        }
+        let text = run_one(graphql_call(THREADS_QUERY, repo, number, extra)) catch {
+            Fail { msg, detail } => {
+                let e = Fail { msg: msg.clone(), detail: detail.clone() }
+                if repo.is_none() && no_repo_here(e) { fail failure("not inside a repo with a GitHub remote; pass -R owner/repo") }
+                fail e
+            }
+        }
+        let repository = repository_of(text)?
+        out.repo = text_at(repository, "nameWithOwner")
+        cursor = ""
+        if repository.get_view("pullRequest") is .Some(pr) {
+            if first {
+                out.convo = read_convo(pr)
+                if pr.get_view("reviews") is .Some(r) { out.older = page_flag(r, "hasPreviousPage") }
+                if pr.get_view("comments") is .Some(c) { out.older = out.older || page_flag(c, "hasPreviousPage") }
+            }
+            if pr.get_view("reviewThreads") is .Some(ts) {
+                if ts.get_view("nodes") is .Some(list) {
+                    for i in 0..list.len() { if list.at_view(i) is .Some(n) { out.threads.push(read_thread(n)) } }
+                }
+                if ts.get_view("pageInfo") is .Some(p) { if bool_at(p, "hasNextPage") { cursor = text_at(p, "endCursor") } }
+            }
+        }
+        first = false
+    }
+    out
+}
+
+priv fn at_or_after(at: str, since: i64) -> bool {
+    if instant(at) is .Some(t) { t >= since } else { false }
+}
+
+priv fn write_said(mut w: Writer, s: Said) {
+    w.text_field("author", s.author)
+    w.text_field("createdAt", s.at)
+    w.text_field("body", s.body)
+}
+
+priv fn write_line(mut w: Writer, name: str, n: Option<u64>) {
+    if n is .Some(x) { w.num_field(name, x) } else {
+        w.key(name)
+        w.out.push_str("null")
+    }
+}
+
+priv fn threads_json(convo: Vec<ConvoItem>, threads: Vec<Thread>) -> str {
+    let w = Writer.new()
+    w.open("{")
+    w.key("conversation")
+    w.open("[")
+    for c in convo {
+        w.item()
+        w.open("{")
+        if c.state is .Some(s) {
+            w.text_field("kind", "review")
+            w.text_field("state", s)
+        } else {
+            w.text_field("kind", "comment")
+        }
+        write_said(mut w, c.said)
+        w.close("}")
+    }
+    w.close("]")
+    w.key("threads")
+    w.open("[")
+    for t in threads {
+        w.item()
+        w.open("{")
+        w.bool_field("isResolved", t.resolved)
+        w.bool_field("isOutdated", t.outdated)
+        w.text_field("path", t.path)
+        write_line(mut w, "line", t.line)
+        write_line(mut w, "originalLine", t.original)
+        w.bool_field("moreComments", t.more)
+        w.key("comments")
+        w.open("[")
+        for c in t.comments {
+            w.item()
+            w.open("{")
+            write_said(mut w, c)
+            w.close("}")
+        }
+        w.close("]")
+        w.close("}")
+    }
+    w.close("]")
+    w.close("}")
+    w.out.push_byte('\n')
+    w.out.into_str_lossy()
+}
+
+pub fn pr_threads(argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { Fail } {
+    let a = parse_args(argv, [
+        Opt { long: "repo", short: "R", takes: true },
+        Opt { long: "all", short: "", takes: false },
+        Opt { long: "author", short: "", takes: true },
+        Opt { long: "since", short: "", takes: true },
+        Opt { long: "full", short: "", takes: false },
+        Opt { long: "json", short: "", takes: false },
+        Opt { long: "help", short: "h", takes: false },
+    ])?
+    if a.has("help") { return "${THREADS_USAGE}\n" }
+    let flag = a.value("repo")
+    let given = pr_number(a.first(), flag)?
+    check_repo(flag)?
+    let since: Option<i64> = .None
+    if a.value("since") is .Some(raw) {
+        since = since_instant(raw)
+        if since.is_none() { fail failure("--since is not a date: $raw") }
+    }
+    let number = given ?? u64_at(parse(run_one(branch_pr_call())?, "pr view --json")?, "number")
+
+    let got = read_conversation(flag, number)?
+    let repo = flag ?? got.repo
+    let total = got.threads.len()
+    let show_all = a.has("all")
+    let author = a.value("author")
+
+    let hidden: u64 = 0
+    let threads: Vec<Thread> = []
+    for t in got.threads {
+        if !show_all && (t.resolved || t.outdated) {
+            hidden += 1
+            continue
+        }
+        if author is .Some(who) { if !t.comments.any({ c => c.author == who }) { continue } }
+        if since is .Some(from) { if !t.comments.any({ c => at_or_after(c.at, from) }) { continue } }
+        threads.push(t.clone())
+    }
+    let convo: Vec<ConvoItem> = []
+    for c in got.convo {
+        if author is .Some(who) { if c.said.author != who { continue } }
+        if since is .Some(from) { if !at_or_after(c.said.at, from) { continue } }
+        convo.push(c.clone())
+    }
+
+    if a.has("json") { return threads_json(convo, threads) }
+
+    let reviews: u64 = 0
+    for c in convo { if c.state.is_some() { reviews += 1 } }
+    let comments = convo.len() - reviews
+    let open: u64 = 0
+    let outdated: u64 = 0
+    for t in threads {
+        if !t.resolved { open += 1 }
+        if t.outdated { outdated += 1 }
+    }
+    let note = if show_all { " ($open open · $outdated outdated)" }
+        else if hidden > 0 { " ($hidden resolved/outdated hidden; --all shows)" }
+        else { "" }
+    let out = "$repo#$number: $reviews review ${plural(reviews, "body", "bodies")} · $comments ${plural(comments, "comment", "comments")} · ${threads.len()}/$total threads$note\n\n"
+    if convo.is_empty() && threads.is_empty() {
+        out.push(if total == 0 { "no review activity\n" } else { "nothing matches the filters\n" })
+        return out
+    }
+
+    let full = a.has("full")
+    for c in convo {
+        let tag = if c.state is .Some(s) { "[review · $s]" } else { "[comment]" }
+        let body = if full { c.said.body.clone() } else { truncate(c.said.body, 600) }
+        out.push("$tag @${c.said.author} (${head(c.said.at, 10)})\n  ${body.replace("\n", "\n  ")}\n\n")
+    }
+    if got.older { out.push("… reviews/comments older than the last 50 omitted\n\n") }
+
+    for i in 0..threads.len() {
+        let t = threads[i].clone()
+        let state = if t.resolved { "RESOLVED" } else { "OPEN" }
+        let stale = if t.outdated { " · outdated" } else { "" }
+        let at = if t.line is .Some(n) { "$n" } else if t.original is .Some(n) { "$n (original)" } else { "?" }
+        out.push("[${i + 1}] $state$stale · ${t.path}:$at\n")
+        for c in t.comments {
+            let body = if full { c.body.clone() } else { truncate(c.body, 600) }
+            out.push("  @${c.author} (${head(c.at, 10)}): ${body.replace("\n", "\n    ")}\n")
+        }
+        if t.more { out.push("  … thread has >50 comments, rest omitted (--json shows the same cap)\n") }
+        out.push("\n")
+    }
+    out
+}

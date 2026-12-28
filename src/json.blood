@@ -1,0 +1,134 @@
+/// Reading `gh`'s JSON, and writing JSON laid out like `JSON.stringify(value, null, 2)`.
+namespace better_gh
+
+/// The string at `key`, or `""` when it is missing or null.
+pub fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+pub fn u64_at(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+pub fn bool_at(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+/// `author.login`; GitHub sends a null author for deleted accounts, shown as `ghost`.
+pub fn login_of(v: std.json.Value) -> str {
+    if v.get_view("author") is .Some(a) {
+        if a.get_view("login") is .Some(l) { return l.as_str() ?? "ghost" }
+    }
+    "ghost"
+}
+
+pub fn len_at(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { if x.is_array() { x.len() } else { 0 } } else { 0 }
+}
+
+/// Appends indented JSON. `key` and `item` place the comma, line break and indent.
+pub struct Writer {
+    pub out: std.bytes.Bytes
+    pub depth: u64
+    pub empty: bool
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { out: std.bytes.Bytes.with_capacity(4096), depth: 0, empty: true }
+}
+
+priv fn line(mut w: Writer) {
+    w.out.push_byte('\n')
+    for _ in 0..w.depth { w.out.push_str("  ") }
+}
+
+pub fn Writer.open(mut w: Writer, bracket: str) {
+    w.out.push_str(bracket)
+    w.depth += 1
+    w.empty = true
+}
+
+pub fn Writer.close(mut w: Writer, bracket: str) {
+    w.depth -= 1
+    if !w.empty { line(mut w) }
+    w.out.push_str(bracket)
+    w.empty = false
+}
+
+pub fn Writer.item(mut w: Writer) {
+    if !w.empty { w.out.push_byte(',') }
+    line(mut w)
+    w.empty = false
+}
+
+pub fn Writer.key(mut w: Writer, name: str) {
+    w.item()
+    std.json.push_str(mut w.out, name)
+    w.out.push_str(": ")
+}
+
+pub fn Writer.text(mut w: Writer, s: str) { std.json.push_str(mut w.out, s) }
+
+pub fn Writer.text_field(mut w: Writer, name: str, s: str) {
+    w.key(name)
+    w.text(s)
+}
+
+pub fn Writer.num_field(mut w: Writer, name: str, n: u64) {
+    w.key(name)
+    w.out.push_u64(n)
+}
+
+pub fn Writer.bool_field(mut w: Writer, name: str, b: bool) {
+    w.key(name)
+    w.out.push_str(if b { "true" } else { "false" })
+}
+
+pub fn Writer.texts_field(mut w: Writer, name: str, items: Vec<str>) {
+    w.key(name)
+    w.open("[")
+    for s in items {
+        w.item()
+        w.text(s)
+    }
+    w.close("]")
+}
+
+/// Any parsed value, members in the order `gh` sent them.
+pub fn Writer.value(mut w: Writer, v: std.json.Value) {
+    match v {
+        .Null => w.out.push_str("null"),
+        .Bool(b) => w.out.push_str(if b { "true" } else { "false" }),
+        .Number(n) => w.out.push_str(n.text),
+        .Str(s) => w.text(s),
+        .List(items) => {
+            w.open("[")
+            for i in 0..items.len() {
+                w.item()
+                w.value(items[i])
+            }
+            w.close("]")
+        }
+        .Object { keys, values } => {
+            w.open("{")
+            w.members(v)
+            w.close("}")
+        }
+    }
+}
+
+/// The members of object `v`, without its braces, so a caller can add its own after them.
+pub fn Writer.members(mut w: Writer, v: std.json.Value) {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            w.key(keys[i])
+            w.value(values[i])
+        }
+    }
+}
+
+/// The field `name` of `v` as it stands, or null.
+pub fn Writer.copy_field(mut w: Writer, name: str, v: std.json.Value) {
+    w.key(name)
+    if v.get_view(name) is .Some(x) { w.value(x) } else { w.out.push_str("null") }
+}

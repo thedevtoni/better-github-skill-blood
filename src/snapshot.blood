@@ -1,0 +1,235 @@
+/// `pr-snapshot`: a PR's whole state in one call.
+namespace better_gh
+
+const SNAPSHOT_USAGE: str = """
+usage: better-gh pr-snapshot [pr] [-R owner/repo] [--full] [--json]
+
+Everything about a PR in one call. Omit [pr] to use the current branch's PR.
+  --full   don't truncate body/comment text
+  --json   structured output, shape:
+           { number, title, state, isDraft, author{login}, url, createdAt,
+             baseRefName, headRefName, headRefOid, mergeable, mergeStateStatus,
+             reviewDecision, additions, deletions, changedFiles, body,
+             files: [{path, additions, deletions}],
+             comments: [{author{login}, createdAt, body}],
+             checks: [{name, state, bucket}],
+             threads: {open, total, capped},
+             reviewsLatest: {<login>: <state>} }
+"""
+
+const SNAPSHOT_FIELDS: str = "number,title,state,isDraft,author,url,createdAt,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles,files,reviews,comments,body"
+
+const COUNTS_QUERY: str = r"
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    pullRequest(number: $number) {
+      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
+    }
+  }
+}"
+
+priv struct SnapshotReads {
+    pr: Result<str, Fail>
+    checks: Result<str, Fail>
+    counts: Result<str, Fail>
+}
+
+priv fn snapshot_pr_call(number: Option<u64>, repo: Option<str>) -> Call {
+    let args: Vec<str> = ["pr", "view"]
+    if number is .Some(n) { args.push("$n") }
+    let args = in_repo(move args, repo)
+    args.push("--json")
+    args.push(SNAPSHOT_FIELDS.clone())
+    Call { args }
+}
+
+pub fn checks_call(number: Option<u64>, repo: Option<str>, fields: str) -> Call {
+    let args: Vec<str> = ["pr", "checks"]
+    if number is .Some(n) { args.push("$n") }
+    let args = in_repo(move args, repo)
+    args.push("--json")
+    args.push(fields.clone())
+    Call { args, ok: [1, 8] }
+}
+
+/// The checks JSON; a PR without checks is an answer, not an error.
+pub fn checks_or_none(move answer: Result<str, Fail>) -> std.json.Value fails { Fail } {
+    let text = match move answer {
+        .Ok(s) => s,
+        .Err(e) => if contains_ci(e.msg, "no checks reported") { "[]" } else { fail e },
+    }
+    parse(if text.is_empty() { "[]" } else { text }, "pr checks")?
+}
+
+/// Every read at once. Without a number, the thread counts wait for it while the other two reads run.
+priv fn read_snapshot(number: Option<u64>, repo: Option<str>) -> SnapshotReads needs { std.sys.Process, std.tasks.Tasks } {
+    let pr = snapshot_pr_call(number, repo)
+    let checks = checks_call(number, repo, "name,state,bucket")
+    if number is .Some(n) {
+        let got = run_all([pr, checks, graphql_call(COUNTS_QUERY, repo, n, [])])
+        return SnapshotReads { pr: try take(mut got, 0), checks: try take(mut got, 1), counts: try take(mut got, 2) }
+    }
+    let (got, counts) = all {
+        run_all([pr.clone(), checks.clone()]),
+        try counts_for_branch(),
+    }
+    SnapshotReads { pr: try take(mut got, 0), checks: try take(mut got, 1), counts }
+}
+
+priv fn counts_for_branch() -> str needs { std.sys.Process } fails { Fail } {
+    let n = u64_at(parse(run_one(branch_pr_call())?, "pr view --json")?, "number")
+    run_one(graphql_call(COUNTS_QUERY, .None, n, []))?
+}
+
+/// The latest submitted review state of each author, in the order they first reviewed.
+priv fn latest_reviews(pr: std.json.Value) -> std.OrderedMap<str, str> {
+    let latest = std.OrderedMap.new<str, str>()
+    if pr.get_view("reviews") is .Some(list) {
+        for i in 0..len_at(pr, "reviews") {
+            if list.at_view(i) is .Some(r) {
+                let state = text_at(r, "state")
+                if state != "PENDING" { latest.insert(login_of(r), state) }
+            }
+        }
+    }
+    latest
+}
+
+/// JavaScript lists whole-number keys first, in numeric order.
+priv fn js_key_order(m: std.OrderedMap<str, str>) -> Vec<str> {
+    let numbers: Vec<(u64, str)> = []
+    let names: Vec<str> = []
+    for k in m.keys() {
+        let n = std.num.parse_u64(k) ?? std.u64.MAX
+        if n < 4_294_967_295 && "$n" == k { numbers.push((n, k.clone())) } else { names.push(k.clone()) }
+    }
+    std.sort.sort_by_key(mut numbers) { p => p.0 }
+    let out: Vec<str> = []
+    for p in numbers { out.push(p.1.clone()) }
+    for k in names { out.push(k.clone()) }
+    out
+}
+
+pub fn pr_snapshot(argv: Vec<str>) -> str needs { std.sys.Process, std.tasks.Tasks } fails { Fail } {
+    let a = parse_args(argv, [
+        Opt { long: "repo", short: "R", takes: true },
+        Opt { long: "full", short: "", takes: false },
+        Opt { long: "json", short: "", takes: false },
+        Opt { long: "help", short: "h", takes: false },
+    ])?
+    if a.has("help") { return "${SNAPSHOT_USAGE}\n" }
+    let flag = a.value("repo")
+    let number = pr_number(a.first(), flag)?
+    check_repo(flag)?
+
+    let reads = read_snapshot(number, flag)
+    let SnapshotReads { pr: pr_read, checks: checks_read, counts: counts_read } = reads
+    if flag.is_none() {
+        if counts_read is .Err(e) { if no_repo_here(e) { fail failure("not inside a repo with a GitHub remote; pass -R owner/repo") } }
+    }
+    let pr_text = match move pr_read { .Ok(s) => s, .Err(e) => fail e }
+    let checks = checks_or_none(move checks_read)?
+    let counts_text = match move counts_read { .Ok(s) => s, .Err(e) => fail e }
+
+    let pr = parse(pr_text, "pr view --json")?
+    let repository = repository_of(counts_text)?
+    let repo = flag ?? text_at(repository, "nameWithOwner")
+    let open: u64 = 0
+    let total: u64 = 0
+    let capped = false
+    if repository.get_view("pullRequest") is .Some(p) {
+        if p.get_view("reviewThreads") is .Some(threads) {
+            if threads.get_view("pageInfo") is .Some(page) { capped = bool_at(page, "hasNextPage") }
+            total = len_at(threads, "nodes")
+            if threads.get_view("nodes") is .Some(nodes) {
+                for i in 0..total { if nodes.at_view(i) is .Some(t) { if !bool_at(t, "isResolved") { open += 1 } } }
+            }
+        }
+    }
+    let latest = latest_reviews(pr)
+
+    if a.has("json") {
+        let w = Writer.new()
+        w.open("{")
+        w.members(pr)
+        w.key("checks")
+        w.value(checks)
+        w.key("threads")
+        w.open("{")
+        w.num_field("open", open)
+        w.num_field("total", total)
+        w.bool_field("capped", capped)
+        w.close("}")
+        w.key("reviewsLatest")
+        w.open("{")
+        for k in js_key_order(latest) { w.text_field(k, latest.get_cloned(k) ?? "") }
+        w.close("}")
+        w.close("}")
+        w.out.push_byte('\n')
+        return w.out.into_str_lossy()
+    }
+
+    let full = a.has("full")
+    let out = "$repo#${u64_at(pr, "number")}: ${text_at(pr, "title")}\n"
+    let draft = if bool_at(pr, "isDraft") { " (draft)" } else { "" }
+    out.push("${text_at(pr, "state")}$draft · @${login_of(pr)} · created ${head(text_at(pr, "createdAt"), 10)} · ${text_at(pr, "url")}\n")
+    out.push("${text_at(pr, "baseRefName")} ← ${text_at(pr, "headRefName")} @ ${head(text_at(pr, "headRefOid"), 12)}\n")
+    let decision = text_at(pr, "reviewDecision")
+    if decision.is_empty() { decision = "NONE" }
+    out.push("mergeable ${text_at(pr, "mergeable")} · mergeState ${text_at(pr, "mergeStateStatus")} · review $decision\n")
+
+    let tallies: Vec<str> = []
+    for bucket in ["pass", "fail", "pending", "skipping", "cancel"] {
+        let n: u64 = 0
+        for i in 0..checks.len() { if checks.at_view(i) is .Some(c) { if text_at(c, "bucket") == bucket { n += 1 } } }
+        if n > 0 { tallies.push("$n $bucket") }
+    }
+    let tally = if tallies.is_empty() { "none reported" } else { std.text.join(tallies, " · ") }
+    out.push("checks: $tally\n")
+    for i in 0..checks.len() {
+        if checks.at_view(i) is .Some(c) { if text_at(c, "bucket") == "fail" { out.push("  ✗ ${text_at(c, "name")}\n") } }
+    }
+
+    let plus = if capped { "+" } else { "" }
+    out.push("threads: $open open / $total$plus\n")
+
+    out.push("files: ${u64_at(pr, "changedFiles")} (+${u64_at(pr, "additions")} −${u64_at(pr, "deletions")})\n")
+    let files = len_at(pr, "files")
+    if pr.get_view("files") is .Some(list) {
+        for i in 0..std.num.min(files, 50) {
+            if list.at_view(i) is .Some(f) {
+                out.push("  +${u64_at(f, "additions")} −${u64_at(f, "deletions")}  ${text_at(f, "path")}\n")
+            }
+        }
+    }
+    if files > 50 { out.push("  … ${files - 50} more files\n") }
+
+    if latest.len() > 0 {
+        let parts: Vec<str> = []
+        for k in latest.keys() { parts.push("$k ${latest.get_cloned(k) ?? ""}") }
+        out.push("reviews: ${std.text.join(parts, " · ")}\n")
+    }
+
+    let comments = len_at(pr, "comments")
+    if comments > 0 {
+        let note = if comments > 5 { " (last 5)" } else { "" }
+        out.push("comments: $comments$note\n")
+        if pr.get_view("comments") is .Some(list) {
+            for i in std.num.max(comments, 5) - 5..comments {
+                if list.at_view(i) is .Some(c) {
+                    let raw = text_at(c, "body")
+                    let body = if full { raw } else { truncate(raw, 400) }
+                    out.push("  @${login_of(c)} ${head(text_at(c, "createdAt"), 10)}: ${body.replace("\n", "\n    ")}\n")
+                }
+            }
+        }
+    }
+
+    let raw = text_at(pr, "body")
+    if !raw.is_empty() {
+        let body = if full { raw } else { truncate(raw, 600) }
+        out.push("body:\n  ${body.replace("\n", "\n  ")}\n")
+    }
+    out
+}
